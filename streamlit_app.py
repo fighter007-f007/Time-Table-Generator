@@ -442,8 +442,22 @@ def find_timetable_excel_table(path):
 
 
 def parse_matrix_timetable_from_pdf(path):
-    """Parse a text-based timetable PDF using pdfplumber table extraction."""
+    """Parse timetable PDFs whose DAY header may be merged/split across rows.
+
+    Supports both common layouts:
+      1) DAY | I | II | ... | VI, followed by a time row.
+      2) A period row (blank first cell) above a separate DAY marker row,
+         with period times split across another row (as in the Term-VI PDF).
+    """
     candidate_tables = []
+
+    def roman_periods(row):
+        labels = []
+        for cell in (row or [])[1:]:
+            text = clean_multiline(cell)
+            match = re.search(r"(?<![A-Za-z])(VIII|VII|VI|IV|V|III|II|I)(?![A-Za-z])", text.upper())
+            labels.append(match.group(1) if match else "")
+        return labels
 
     with pdfplumber.open(str(path)) as pdf:
         for page_no, page in enumerate(pdf.pages, start=1):
@@ -457,78 +471,113 @@ def parse_matrix_timetable_from_pdf(path):
                     tables = page.extract_tables(settings)
                 except Exception:
                     tables = []
+
                 for table in tables:
                     if not table:
                         continue
                     rows = [[clean_multiline(c) for c in (row or [])] for row in table]
                     if not rows:
                         continue
+                    ncols = max((len(r) for r in rows), default=0)
+                    if ncols < 5:
+                        continue
 
-                    # Score tables rather than blindly selecting the widest one.
-                    # The desired timetable table normally starts with DAY and has
-                    # 6+ time-bearing period columns.
-                    first = rows[0]
-                    first_text = " ".join(first).replace("\n", " ")
-                    day_first = bool(first and norm(first[0]) == "day")
-                    time_cells = sum(1 for c in first if extract_time(c))
-                    day_rows = sum(1 for r in rows if r and weekday(r[0]))
-                    score = (
-                        1000 if day_first else 0
-                    ) + time_cells * 100 + min(len(first), 10) * 5 + min(day_rows, 7) * 20
+                    # Look for a row containing the DAY header. In some PDF layouts,
+                    # DAY is on its own row directly below the I-VI period labels.
+                    day_header_candidates = [
+                        i for i, row in enumerate(rows)
+                        if row and norm(row[0]) == "day"
+                    ]
+                    for day_idx in day_header_candidates:
+                        header_options = []
+                        for h_idx in range(max(0, day_idx - 3), day_idx + 1):
+                            labels = roman_periods(rows[h_idx])
+                            label_count = sum(bool(x) for x in labels)
+                            if label_count >= 4:
+                                # Prefer the closest valid period header, then the
+                                # row with the greatest number of Roman numerals.
+                                header_options.append((label_count, -abs(day_idx - h_idx), h_idx, labels))
+                        if not header_options:
+                            continue
+                        _, _, header_idx, labels = max(header_options, key=lambda x: (x[0], x[1]))
 
-                    if day_first or ("day" in norm(first_text) and extract_time(first_text)):
-                        candidate_tables.append((score, page_no, rows))
+                        # The first actual weekday row marks the start of timetable data.
+                        data_start_idx = next(
+                            (i for i in range(day_idx + 1, len(rows))
+                             if rows[i] and weekday(rows[i][0])),
+                            None,
+                        )
+                        if data_start_idx is None:
+                            continue
+                        day_count = sum(1 for row in rows[data_start_idx:] if row and weekday(row[0]))
+                        if day_count < 3:
+                            continue
+
+                        # Select the nearby row carrying the most time strings. Times
+                        # can be split over multiple cells/rows in PDFs with merged headers.
+                        time_options = []
+                        for t_idx in range(max(0, header_idx - 1), min(len(rows), header_idx + 5)):
+                            if t_idx == header_idx:
+                                continue
+                            row = rows[t_idx]
+                            count = sum(1 for cell in row[1:1 + len(labels)] if extract_time(cell))
+                            if count:
+                                # Prefer more time cells; in ties prefer the row closest to
+                                # the period header and lying before the first weekday row.
+                                time_options.append((count, -abs(t_idx - header_idx), -t_idx, t_idx))
+                        time_idx = max(time_options)[-1] if time_options else None
+
+                        score = len(labels) * 100 + day_count * 20
+                        if time_idx is not None:
+                            score += sum(1 for c in rows[time_idx][1:1 + len(labels)] if extract_time(c)) * 10
+                        candidate_tables.append((score, page_no, rows, header_idx, time_idx, data_start_idx, labels))
+
+                    # Additional fallback: some exports omit the literal DAY cell but
+                    # still have a period header row and several weekday rows.
+                    if not day_header_candidates:
+                        for header_idx, row in enumerate(rows[:8]):
+                            labels = roman_periods(row)
+                            if sum(bool(x) for x in labels) < 4:
+                                continue
+                            data_start_idx = next(
+                                (i for i in range(header_idx + 1, len(rows))
+                                 if rows[i] and weekday(rows[i][0])),
+                                None,
+                            )
+                            if data_start_idx is None:
+                                continue
+                            day_count = sum(1 for r in rows[data_start_idx:] if r and weekday(r[0]))
+                            if day_count >= 3:
+                                candidate_tables.append((sum(bool(x) for x in labels) * 100 + day_count * 20,
+                                                         page_no, rows, header_idx, None, data_start_idx, labels))
 
     if not candidate_tables:
         raise RuntimeError(
-            "Could not identify a timetable table in the PDF. "
-            "Use a text-based PDF with days on the left and periods/times across the top."
+            "Could not identify the timetable table in the PDF. "
+            "The PDF was found, but its header layout was not recognized."
         )
 
-    _, page_no, rows = max(candidate_tables, key=lambda x: x[0])
-
-    # The selected standard table should have the header in its first row. If not,
-    # locate the best row containing DAY + time information.
-    header_idx = 0
-    if not (rows[0] and norm(rows[0][0]) == "day"):
-        for i, row in enumerate(rows[:12]):
-            row_text = " ".join(row)
-            if row and norm(row[0]) == "day" and extract_time(row_text):
-                header_idx = i
-                break
-
+    _, page_no, rows, header_idx, time_idx, data_start_idx, labels = max(
+        candidate_tables, key=lambda x: x[0]
+    )
     header = rows[header_idx]
-    if len(header) < 3:
-        raise RuntimeError("The PDF timetable does not contain enough period columns.")
-
-    ncols = len(header)
-
-    # The supplied master timetable PDF uses two header rows:
-    # row 1 contains I/II/III/... and row 2 contains the actual times.
-    # Combine them so the generated personal timetable gets both period and time.
-    time_row = None
-    if header_idx + 1 < len(rows):
-        candidate = rows[header_idx + 1]
-        if len(candidate) >= ncols and any(extract_time(c or "") for c in candidate):
-            time_row = candidate
+    n_periods = min(len(labels), max(0, len(header) - 1))
+    time_row = rows[time_idx] if time_idx is not None else []
 
     periods = []
-    for idx, h in enumerate(header[1:], start=1):
-        h = clean(h)
-        time_text = clean(time_row[idx] if time_row is not None and idx < len(time_row) else "")
-        time_value = extract_time(time_text) or extract_time(h)
-        period_value = re.sub(r"[^IVX]+", "", h.upper()) if re.fullmatch(r"[IVX]+", h.upper()) else h
-        periods.append({
-            "label": period_value or f"Period {idx}",
-            "time": time_value,
-        })
+    for idx in range(n_periods):
+        header_cell = header[idx + 1] if idx + 1 < len(header) else ""
+        time_cell = time_row[idx + 1] if idx + 1 < len(time_row) else ""
+        time_value = extract_time(time_cell) or extract_time(header_cell)
+        periods.append({"label": labels[idx] or f"Period {idx + 1}", "time": time_value})
 
-    # Coalesce continuation rows created by merged PDF cells.
+    # Coalesce wrapped/continued rows until the next weekday label.
     timetable_rows = []
     current = None
-    for raw_row in rows[header_idx + 1:]:
-        row = list(raw_row or []) + [""] * max(0, ncols - len(raw_row or []))
-        row = [clean_multiline(c) for c in row[:ncols]]
+    expected_cols = n_periods + 1
+    for raw_row in rows[data_start_idx:]:
+        row = list(raw_row or []) + [""] * max(0, expected_cols - len(raw_row or []))
+        row = [clean_multiline(cell) for cell in row[:expected_cols]]
         if not any(row):
             continue
 
@@ -538,38 +587,34 @@ def parse_matrix_timetable_from_pdf(path):
                 timetable_rows.append(current)
             current = {"day": row_day, "cells": row[1:]}
         elif current is not None:
-            for j in range(1, ncols):
-                extra = row[j]
+            for j in range(n_periods):
+                extra = row[j + 1] if j + 1 < len(row) else ""
                 if not extra:
                     continue
-                if current["cells"][j - 1]:
-                    current["cells"][j - 1] += "\n" + extra
+                if current["cells"][j]:
+                    current["cells"][j] += "\n" + extra
                 else:
-                    current["cells"][j - 1] = extra
+                    current["cells"][j] = extra
 
     if current is not None:
         timetable_rows.append(current)
 
     output = []
-    for tr in timetable_rows:
-        day = tr["day"]
+    for timetable_row in timetable_rows:
         for j, period in enumerate(periods):
-            cell = clean_multiline(tr["cells"][j] if j < len(tr["cells"]) else "")
-            if not cell:
-                continue
-            output.append({
-                "day": day,
-                "period": period["label"],
-                "time": period["time"],
-                "cell": cell,
-                "pdf_page": page_no,
-            })
+            cell = clean_multiline(timetable_row["cells"][j] if j < len(timetable_row["cells"]) else "")
+            if cell:
+                output.append({
+                    "day": timetable_row["day"],
+                    "period": period["label"],
+                    "time": period["time"],
+                    "cell": cell,
+                    "pdf_page": page_no,
+                })
 
     if not output:
         raise RuntimeError("The PDF timetable table was found, but no class cells were extracted.")
-
     return output
-
 
 
 def parse_timetable(path):
@@ -640,18 +685,36 @@ def subject_matches_cell(subject, section, cell):
     return False
 
 def matching_line(cell, subject, section):
-    # Word tables often place multiple classes in one cell using line breaks.
-    # Keep the line boundaries so the room belongs to the matched subject.
+    # Word/PDF tables may place multiple classes in one cell using line breaks.
+    # Keep line boundaries so faculty and room details stay with the right class.
     raw = str(cell or "").replace("\r", "\n")
     lines = [clean(x) for x in re.split(r"\n|\|", raw) if clean(x)]
 
+    # First prefer an exact subject + section match.
     for line in lines:
         if subject_matches_cell(subject, section, line):
             return line
 
+    # Some master timetables show a shared course without printing its section
+    # (for example, "RAI AK"), even though the enrollment workbook has A/B lists.
+    # Accept such a line only when it does NOT explicitly name another section.
+    if section:
+        subj_re = re.escape(clean(subject))
+        explicit_section_patterns = [
+            rf"(?<![A-Za-z0-9]){subj_re}\s*\(\s*[A-D]\s*\)",
+            rf"(?<![A-Za-z0-9]){subj_re}\s+\([^)]*\)\s+[A-D](?![A-Za-z0-9])",
+            rf"(?<![A-Za-z0-9]){subj_re}\s+[A-D]\s+(?=(?:\([^)]*\)|[A-Z]{{2,4}}\b|G\s*-|L\s*-))",
+        ]
+        subject_token = re.compile(rf"(?<![A-Za-z0-9]){subj_re}(?![A-Za-z0-9])", re.I)
+        for line in lines:
+            if not subject_token.search(line):
+                continue
+            if any(re.search(pattern, line, flags=re.I) for pattern in explicit_section_patterns):
+                continue
+            return line
+
     if subject_matches_cell(subject, section, clean(raw)):
         return clean(raw)
-
     return ""
 
 
@@ -694,6 +757,24 @@ def extract_faculty(cell, subject="", section=""):
         if candidate.upper() in {"PRE", "POST"}:
             continue
         return candidate
+
+    # A few timetable cells print faculty initials without parentheses,
+    # e.g. "RAI AK". Extract the initials following the subject code.
+    if subject:
+        subject_match = re.search(
+            rf"(?<![A-Za-z0-9]){re.escape(clean(subject))}(?![A-Za-z0-9])",
+            raw, flags=re.I
+        )
+        if subject_match:
+            remainder = raw[subject_match.end():]
+            # Drop a section marker and any room/location marker before looking
+            # for a short faculty-initial token.
+            remainder = re.sub(r"^\s*\(\s*[A-D]\s*\)", " ", remainder, flags=re.I)
+            remainder = re.sub(r"\b(?:G|L)\s*-\s*\d+\b|\bL\s*-\s*B\b|\bLB\b", " ", remainder, flags=re.I)
+            tokens = re.findall(r"(?<![A-Za-z])[A-Z]{2,4}(?:/[A-Z]{2,4})*(?![A-Za-z])", remainder.upper())
+            tokens = [token for token in tokens if token not in {"PRE", "POST", "OFFICE", "HOURS"}]
+            if tokens:
+                return tokens[0]
 
     return ""
 
